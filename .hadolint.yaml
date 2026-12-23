@@ -4,6 +4,11 @@
 # or ldd gave no answer, and an image missing a PostgreSQL library cannot pass
 # the smoke. Switching the shell would add one risk instead (`grep -q` closing
 # a pipe early is a failure under pipefail).
+#
+# DL3006 asks for an explicit tag on every FROM. Each FROM here names an ARG
+# from the top of the Dockerfile, and each of those is pinned by tag AND by
+# digest; hadolint 2.12 cannot see through the ARG and reports the tag missing.
 ignored:
   - DL4006
+  - DL3006
 failure-threshold: warning
