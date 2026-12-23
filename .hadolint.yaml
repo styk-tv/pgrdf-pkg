@@ -1,0 +1,9 @@
+# DL4006 asks for `pipefail` before any RUN that contains a pipe. The pipes in
+# this Dockerfile all read `ldd`, and each is followed by a check on what it
+# produced: the build stops if pgRDF or the console has an unresolved library
+# or ldd gave no answer, and an image missing a PostgreSQL library cannot pass
+# the smoke. Switching the shell would add one risk instead (`grep -q` closing
+# a pipe early is a failure under pipefail).
+ignored:
+  - DL4006
+failure-threshold: warning

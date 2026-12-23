@@ -1,0 +1,550 @@
+name: release
+
+# Two images from one Dockerfile, released together under one version:
+#
+#   ghcr.io/styk-tv/pgrdf-core   PostgreSQL 18 with pgRDF. Port 5432 only.
+#   ghcr.io/styk-tv/pgrdf        pgrdf-core plus the pgRDF console (port 3303).
+#
+# A release is the git tag  v<pgRDF version>  (or  v<pgRDF version>-<n>  for
+# the n-th packaging of one pgRDF version) on a commit of main. The version is
+# read from the Dockerfile's pins; the tag has to say the same.
+#
+# The jobs, in order, and what each one is for:
+#
+#   pins     The Go code passes its tests, and every upstream artifact (pgRDF,
+#            the console) is attested by its own repository. Nothing is built
+#            before this passes.
+#   verify   Both images are built and smoked NATIVELY on amd64 and on arm64.
+#            Each records what its images contain, file by file.
+#   publish  Both images, both architectures, are pushed BY DIGEST, with no
+#            tag. Each is compared, file by file, with the image that was
+#            smoked, and pgrdf is checked to be pgrdf-core plus layers. The
+#            digests are attested. Only then do the version tag and `latest`
+#            move.
+#   prove    The published images are pulled with NO credentials on both
+#            architectures and smoked again: what anyone gets from `docker run`.
+#   release  The GitHub Release.
+#
+# So nothing a person can pull by tag exists until every gate and the
+# attestation have passed, and a failed gate never leaves an unattested
+# `latest` behind.
+#
+# What runs when:
+#   pull request, push to main          pins + verify (nothing is pushed)
+#   run by hand with "rehearse" ticked  + publish BY DIGEST and prove, with
+#                                       nothing attested and no tag moved: the
+#                                       whole publish path, without a release
+#   a v* tag                            everything
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - v*
+  # Also the recovery for a tag push GitHub dropped: run this workflow on the
+  # tag (`gh workflow run release.yml --ref <tag>`), never delete and re-push
+  # the tag.
+  workflow_dispatch:
+    inputs:
+      rehearse:
+        description: 'Rehearse the publish path (push by digest, compare, pull anonymously). Nothing is attested and no tag moves. main only.'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CORE_IMAGE: ghcr.io/styk-tv/pgrdf-core
+  PGRDF_IMAGE: ghcr.io/styk-tv/pgrdf
+
+jobs:
+  pins:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.coords.outputs.version }}
+      mode: ${{ steps.coords.outputs.mode }}
+      pgrdf_amd64: ${{ steps.upstream.outputs.pgrdf_amd64 }}
+      pgrdf_arm64: ${{ steps.upstream.outputs.pgrdf_arm64 }}
+      console_amd64: ${{ steps.upstream.outputs.console_amd64 }}
+      console_arm64: ${{ steps.upstream.outputs.console_arm64 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          # No go.sum: this repo's Go code uses the standard library only.
+          cache: false
+
+      - name: Go format, vet and tests (the launcher and the supervisor are this repo's own code)
+        run: |
+          set -euo pipefail
+          out="$(gofmt -l ./cmd ./internal)"
+          if [ -n "$out" ]; then echo "::error::gofmt: unformatted files: $out"; exit 1; fi
+          go vet ./...
+          go test ./...
+
+      - name: The README names the release these pins build
+        run: bash scripts/check-readme.sh
+
+      # The version is the Dockerfile's. On a tag, the tag must say the same
+      # and the commit must be on main: a release is never cut from a side
+      # branch, and never under a version the tree does not declare.
+      - name: Release coordinates
+        id: coords
+        env:
+          REHEARSE: ${{ github.event_name == 'workflow_dispatch' && inputs.rehearse }}
+        run: |
+          set -euo pipefail
+          source scripts/lib/pins.sh
+          VERSION="$PIN_IMAGE_VERSION"
+          MODE=check
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [ "$GITHUB_REF_NAME" != "$VERSION" ]; then
+              echo "::error::the tag is $GITHUB_REF_NAME, the Dockerfile's pins say $VERSION"; exit 1
+            fi
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::refusing to release a tag outside origin/main history: $GITHUB_SHA"; exit 1
+            fi
+            MODE=release
+          elif [ "$REHEARSE" = "true" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::a rehearsal pushes to the real packages (by digest, untagged), so it runs on main only — this is $GITHUB_REF"; exit 1
+            fi
+            MODE=rehearse
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "version: $VERSION   mode: $MODE"
+          bash scripts/lib/pins.sh
+
+      # A pin is consulted or it is decorative: pgRDF and the console are
+      # verified against their own repositories' attestations, and the
+      # console's two architectures against each other, before any build.
+      - name: Upstream artifacts are attested, and are one release on both architectures
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/verify-upstream.sh
+
+  verify:
+    needs: pins
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # pgRDF by the digests the pins job verified, not by tag.
+      - name: Build pgrdf-core for this runner's architecture (nothing is pushed)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          target: core
+          platforms: linux/${{ matrix.arch }}
+          push: false
+          load: true
+          provenance: false
+          tags: pgrdf-core:ci-gate
+          build-args: |
+            IMAGE_VERSION=${{ needs.pins.outputs.version }}
+            GIT_SHA=${{ github.sha }}
+            PGRDF_BUNDLE_AMD64=${{ needs.pins.outputs.pgrdf_amd64 }}
+            PGRDF_BUNDLE_ARM64=${{ needs.pins.outputs.pgrdf_arm64 }}
+          cache-from: type=gha,scope=${{ github.sha }}-${{ matrix.arch }}
+
+      - name: Build pgrdf for this runner's architecture (nothing is pushed)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          target: pgrdf
+          platforms: linux/${{ matrix.arch }}
+          push: false
+          load: true
+          provenance: false
+          tags: pgrdf:ci-gate
+          build-args: |
+            IMAGE_VERSION=${{ needs.pins.outputs.version }}
+            GIT_SHA=${{ github.sha }}
+            PGRDF_BUNDLE_AMD64=${{ needs.pins.outputs.pgrdf_amd64 }}
+            PGRDF_BUNDLE_ARM64=${{ needs.pins.outputs.pgrdf_arm64 }}
+          # Scoped to THIS commit and architecture: a layer from an earlier
+          # commit can never be paired with this one. This build contains every
+          # stage of pgrdf-core's, so one cache serves both images.
+          cache-from: type=gha,scope=${{ github.sha }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ github.sha }}-${{ matrix.arch }}
+
+      - name: Built for the architecture this runner is
+        run: |
+          set -euo pipefail
+          for image in pgrdf-core:ci-gate pgrdf:ci-gate; do
+            got="$(docker image inspect "$image" --format '{{.Architecture}}')"
+            [ "$got" = "${{ matrix.arch }}" ] || { echo "::error::$image architecture is $got, expected ${{ matrix.arch }}"; exit 1; }
+          done
+          case "$(uname -m)" in
+            x86_64) host=amd64 ;;
+            aarch64|arm64) host=arm64 ;;
+            *) host="$(uname -m)" ;;
+          esac
+          [ "$host" = "${{ matrix.arch }}" ] || { echo "::error::this runner is $host, so the smokes would run ${{ matrix.arch }} under emulation"; exit 1; }
+
+      - name: pgrdf is pgrdf-core plus layers
+        run: bash scripts/verify-layering.sh local pgrdf-core:ci-gate pgrdf:ci-gate
+
+      - name: Smoke pgrdf-core (pgRDF answers, 5432 only, no console, access rules)
+        run: bash scripts/smoke-core.sh pgrdf-core:ci-gate
+
+      # The console binary in the image is compared byte for byte with the one
+      # in the console's own attested image for this architecture.
+      - name: Smoke pgrdf (console connected, /mcp served, read-only, access rules)
+        env:
+          CONSOLE_REF: ${{ matrix.arch == 'amd64' && needs.pins.outputs.console_amd64 || needs.pins.outputs.console_arm64 }}
+        run: bash scripts/smoke-pgrdf.sh pgrdf:ci-gate
+
+      - name: Record what was smoked
+        run: |
+          set -euo pipefail
+          mkdir -p gated
+          for name in core pgrdf; do
+            case "$name" in
+              core)  image=pgrdf-core:ci-gate ;;
+              pgrdf) image=pgrdf:ci-gate ;;
+            esac
+            bash scripts/image-content-manifest.sh "$image" --rootfs "$RUNNER_TEMP/rootfs-$name" > "gated/gated-${name}-${{ matrix.arch }}.txt"
+            bash scripts/image-facts.sh "$RUNNER_TEMP/rootfs-$name" > "gated/facts-${name}-${{ matrix.arch }}.txt"
+            echo "$name: $(wc -l < "gated/gated-${name}-${{ matrix.arch }}.txt") entries"
+            sed 's/^/  /' "gated/facts-${name}-${{ matrix.arch }}.txt"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gated-${{ matrix.arch }}
+          path: gated/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: needs.pins.outputs.mode != 'check'
+    needs: [pins, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      # id-token + attestations: SLSA Build Provenance v1.
+      id-token: write
+      attestations: write
+    outputs:
+      core_digest: ${{ steps.push_core.outputs.digest }}
+      pgrdf_digest: ${{ steps.push_pgrdf.outputs.digest }}
+    env:
+      VERSION: ${{ needs.pins.outputs.version }}
+      MODE: ${{ needs.pins.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gated-*
+          path: gated
+          merge-multiple: true
+
+      # Judged BEFORE anything is pushed: the two smoked architectures of each
+      # image must ship the same C library and need the same glibc. A revision
+      # label cannot show a per-architecture base mismatch; these bytes can.
+      - name: The two smoked architectures are one build (same libc, same glibc floors)
+        run: |
+          set -euo pipefail
+          for name in core pgrdf; do
+            echo "$name amd64:"; sed 's/^/  /' "gated/facts-${name}-amd64.txt"
+            echo "$name arm64:"; sed 's/^/  /' "gated/facts-${name}-arm64.txt"
+            if ! diff "gated/facts-${name}-amd64.txt" "gated/facts-${name}-arm64.txt"; then
+              echo "::error::$name: the two architectures differ in libc or in the glibc they need — an input was built on a different base per architecture"
+              exit 1
+            fi
+          done
+
+      # Versions are never reused. A release is refused here if the registry
+      # already holds the version under either name, whatever started this run.
+      - name: This version is not already published
+        if: needs.pins.outputs.mode == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for image in "$CORE_IMAGE" "$PGRDF_IMAGE"; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $(printf '%s' "$GH_TOKEN" | base64 -w0)" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json' \
+              "https://ghcr.io/v2/${image#ghcr.io/}/manifests/${VERSION}")"
+            echo "registry answered $code for ${image}:${VERSION}"
+            if [ "$code" = "200" ]; then
+              echo "::error::${image}:${VERSION} is already published; versions are never reused — raise PKG_REVISION in the Dockerfile"
+              exit 1
+            fi
+          done
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Pushed by digest: the images are in the registry, but no tag names
+      # them, so nothing can pull them by version or by `latest` yet. The
+      # layers come from the caches the two verify jobs wrote for this commit.
+      - name: Build pgrdf-core for both architectures and push BY DIGEST (no tag yet)
+        id: push_core
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          target: core
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          outputs: type=image,name=${{ env.CORE_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            IMAGE_VERSION=${{ needs.pins.outputs.version }}
+            GIT_SHA=${{ github.sha }}
+            PGRDF_BUNDLE_AMD64=${{ needs.pins.outputs.pgrdf_amd64 }}
+            PGRDF_BUNDLE_ARM64=${{ needs.pins.outputs.pgrdf_arm64 }}
+          cache-from: |
+            type=gha,scope=${{ github.sha }}-amd64
+            type=gha,scope=${{ github.sha }}-arm64
+
+      - name: Build pgrdf for both architectures and push BY DIGEST (no tag yet)
+        id: push_pgrdf
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          target: pgrdf
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          outputs: type=image,name=${{ env.PGRDF_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            IMAGE_VERSION=${{ needs.pins.outputs.version }}
+            GIT_SHA=${{ github.sha }}
+            PGRDF_BUNDLE_AMD64=${{ needs.pins.outputs.pgrdf_amd64 }}
+            PGRDF_BUNDLE_ARM64=${{ needs.pins.outputs.pgrdf_arm64 }}
+          cache-from: |
+            type=gha,scope=${{ github.sha }}-amd64
+            type=gha,scope=${{ github.sha }}-arm64
+
+      - name: The published images ARE the smoked images (file by file, both architectures)
+        env:
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          bash scripts/verify-published.sh core  "$CORE_IMAGE"  "${{ steps.push_core.outputs.digest }}"  gated
+          bash scripts/verify-published.sh pgrdf "$PGRDF_IMAGE" "${{ steps.push_pgrdf.outputs.digest }}" gated
+
+      - name: The published pgrdf is the published pgrdf-core plus layers
+        run: bash scripts/verify-layering.sh registry "${CORE_IMAGE}@${{ steps.push_core.outputs.digest }}" "${PGRDF_IMAGE}@${{ steps.push_pgrdf.outputs.digest }}"
+
+      - name: Rehearsal stops here (nothing attested, no tag moved)
+        if: needs.pins.outputs.mode == 'rehearse'
+        run: |
+          echo "pgrdf-core  ${CORE_IMAGE}@${{ steps.push_core.outputs.digest }}"
+          echo "pgrdf       ${PGRDF_IMAGE}@${{ steps.push_pgrdf.outputs.digest }}"
+          echo "Both are in the registry by digest only. No tag names them and they carry no attestation."
+
+      # SLSA Build Provenance v1, signed through Sigstore and pushed to GHCR
+      # beside each image.
+      - name: Attest pgrdf-core (SLSA Build Provenance v1)
+        if: needs.pins.outputs.mode == 'release'
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-name: ${{ env.CORE_IMAGE }}
+          subject-digest: ${{ steps.push_core.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest pgrdf (SLSA Build Provenance v1)
+        if: needs.pins.outputs.mode == 'release'
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-name: ${{ env.PGRDF_IMAGE }}
+          subject-digest: ${{ steps.push_pgrdf.outputs.digest }}
+          push-to-registry: true
+
+      - name: Both attestations verify
+        if: needs.pins.outputs.mode == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://${CORE_IMAGE}@${{ steps.push_core.outputs.digest }}" --repo "${{ github.repository }}"
+          gh attestation verify "oci://${PGRDF_IMAGE}@${{ steps.push_pgrdf.outputs.digest }}" --repo "${{ github.repository }}"
+
+      # Only now. A tag is a name for the digest that passed; moving it copies
+      # no bytes, and each tag is read back and compared with that digest.
+      - name: Move the tags to the attested digests
+        if: needs.pins.outputs.mode == 'release'
+        run: |
+          set -euo pipefail
+          move() { # <image repo> <attested index digest>
+            local image="$1" digest="$2" tag got
+            docker buildx imagetools create -t "${image}:${VERSION}" -t "${image}:latest" "${image}@${digest}"
+            for tag in "$VERSION" latest; do
+              got="$(docker buildx imagetools inspect "${image}:${tag}" --format '{{.Manifest.Digest}}')"
+              if [ "$got" != "$digest" ]; then
+                echo "::error::${image}:${tag} names $got, expected the attested $digest"; exit 1
+              fi
+              echo "${image}:${tag} -> $got"
+            done
+          }
+          move "$CORE_IMAGE"  "${{ steps.push_core.outputs.digest }}"
+          move "$PGRDF_IMAGE" "${{ steps.push_pgrdf.outputs.digest }}"
+
+  prove:
+    needs: [pins, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.pins.outputs.version }}
+      MODE: ${{ needs.pins.outputs.mode }}
+      CORE_DIGEST: ${{ needs.publish.outputs.core_digest }}
+      PGRDF_DIGEST: ${{ needs.publish.outputs.pgrdf_digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # No login anywhere in this job, and an empty docker config on top of
+      # that: what passes here is what anyone gets with a bare `docker run`.
+      # If a package is not public this is the step that says so. It can be
+      # re-run by itself ("Re-run failed jobs") once the package is public;
+      # nothing is rebuilt.
+      - name: Anyone can read both images, and the tags name the attested digests
+        run: |
+          set -euo pipefail
+          check() { # <image repo> <index digest>
+            local image="$1" digest="$2" repo token ref got
+            repo="${image#ghcr.io/}"
+            token="$(curl -fsS "https://ghcr.io/token?scope=repository:${repo}:pull" | python3 -c 'import sys, json; print(json.load(sys.stdin)["token"])')" || {
+              echo "::error::ghcr.io refused an anonymous pull token for ${repo} — the package is not public. Set its visibility to Public in the package settings, then re-run this job."
+              exit 1
+            }
+            if [ "$MODE" = "release" ]; then refs="$VERSION latest"; else refs="$digest"; fi
+            for ref in $refs; do
+              got="$(curl -fsSI -H "Authorization: Bearer ${token}" \
+                -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+                "https://ghcr.io/v2/${repo}/manifests/${ref}" | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }')" || {
+                echo "::error::anonymous read of ${image} at ${ref} was refused — the package is not public. Set its visibility to Public in the package settings, then re-run this job."
+                exit 1
+              }
+              if [ "$got" != "$digest" ]; then
+                echo "::error::anonymous read of ${image} at ${ref} names '${got}', expected ${digest}"; exit 1
+              fi
+              echo "anonymous: ${image} at ${ref} -> ${got}"
+            done
+          }
+          check "$CORE_IMAGE"  "$CORE_DIGEST"
+          check "$PGRDF_IMAGE" "$PGRDF_DIGEST"
+
+      - name: Pull with no credentials and smoke both published images
+        env:
+          CONSOLE_REF: ${{ matrix.arch == 'amd64' && needs.pins.outputs.console_amd64 || needs.pins.outputs.console_arm64 }}
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG="$(mktemp -d)"; export DOCKER_CONFIG
+          if [ "$MODE" = "release" ]; then
+            core="${CORE_IMAGE}:${VERSION}"; full="${PGRDF_IMAGE}:${VERSION}"
+          else
+            core="${CORE_IMAGE}@${CORE_DIGEST}"; full="${PGRDF_IMAGE}@${PGRDF_DIGEST}"
+          fi
+          for ref in "$core" "$full"; do
+            docker pull "$ref"
+            got="$(docker image inspect "$ref" --format '{{.Architecture}}')"
+            [ "$got" = "${{ matrix.arch }}" ] || { echo "::error::$ref: pulled architecture is $got, expected ${{ matrix.arch }}"; exit 1; }
+          done
+          bash scripts/smoke-core.sh "$core"
+          bash scripts/smoke-pgrdf.sh "$full"
+
+  release:
+    if: needs.pins.outputs.mode == 'release'
+    needs: [pins, publish, prove]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write          # the GitHub Release object
+      attestations: read
+    env:
+      VERSION: ${{ needs.pins.outputs.version }}
+      CORE_DIGEST: ${{ needs.publish.outputs.core_digest }}
+      PGRDF_DIGEST: ${{ needs.publish.outputs.pgrdf_digest }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tags a person pulls are attested
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://${CORE_IMAGE}:${VERSION}" --repo "${{ github.repository }}"
+          gh attestation verify "oci://${PGRDF_IMAGE}:${VERSION}" --repo "${{ github.repository }}"
+
+      - name: Publish GitHub Release
+        run: |
+          set -euo pipefail
+          source scripts/lib/pins.sh
+          cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          pgRDF ${PIN_PGRDF_VERSION} on PostgreSQL ${PIN_POSTGRES_SERVER_VERSION}, as two images (linux/amd64 and linux/arm64, public, no login needed).
+
+          **\`${PGRDF_IMAGE}:${VERSION}\`** — PostgreSQL with pgRDF and the pgRDF console ${PIN_CONSOLE_VERSION}. The console is already connected to the database and serves its UI, \`/api\` and \`/mcp\` on port 3303. Read-only by default.
+
+          \`\`\`sh
+          docker run -d --name pgrdf -p 127.0.0.1:3303:3303 ${PGRDF_IMAGE}:${VERSION}
+          # the console:                                      http://localhost:3303
+          # the same data for agents (MCP, streamable HTTP):  http://localhost:3303/mcp
+          \`\`\`
+
+          **\`${CORE_IMAGE}:${VERSION}\`** — PostgreSQL with pgRDF and nothing else. One port, 5432. No console, no MCP.
+
+          \`\`\`sh
+          docker run -d --name pgrdf-core -e POSTGRES_PASSWORD=choose-one -p 127.0.0.1:5432:5432 ${CORE_IMAGE}:${VERSION}
+          \`\`\`
+
+          | image | digest |
+          |---|---|
+          | \`pgrdf\` | \`${PGRDF_DIGEST}\` |
+          | \`pgrdf-core\` | \`${CORE_DIGEST}\` |
+
+          Both carry SLSA Build Provenance v1:
+
+          \`\`\`sh
+          gh attestation verify oci://${PGRDF_IMAGE}:${VERSION} --repo ${{ github.repository }}
+          gh attestation verify oci://${CORE_IMAGE}:${VERSION} --repo ${{ github.repository }}
+          \`\`\`
+
+          Loading data, passwords and every setting: [README](https://github.com/${{ github.repository }}#readme).
+          NOTES
+          if gh release view "$GITHUB_REF_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --repo "${{ github.repository }}" \
+              --title "pgrdf ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "${{ github.repository }}" --verify-tag \
+              --title "pgrdf ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
