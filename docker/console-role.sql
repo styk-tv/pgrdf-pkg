@@ -1,16 +1,13 @@
--- pgrdf first-start SQL. pgrdf-pg-launcher pipes it through
--- `postgres --single` right after initdb, before the server starts, in
--- database `postgres`, as the superuser. It runs once: the launcher only
--- reaches it when the data directory holds no PG_VERSION.
+-- The console's role, created at image build. The build pipes this file
+-- through `postgres --single`, in database `postgres`, as the superuser.
 --
 -- EVERY STATEMENT IS ONE PHYSICAL LINE. `postgres --single` ends a command at
 -- a bare newline, not at `;`.
-CREATE EXTENSION IF NOT EXISTS pgrdf;
-
--- The console's role. The console connects as pgrdf_mcp__<PGRDF_INSTANCE>
--- (dashes become underscores) and refuses every read if it finds itself
--- connected as anything else, so this name and the image's PGRDF_INSTANCE=pgrdf
--- are one setting in two places.
+--
+-- The console connects as pgrdf_mcp__<PGRDF_INSTANCE> (dashes become
+-- underscores) and refuses every read if it finds itself connected as
+-- anything else, so this name and the image's PGRDF_INSTANCE=pgrdf are one
+-- setting in two places.
 --
 -- READ-ONLY, and that is enforced here, not only by the console's posture:
 -- the role holds no INSERT, UPDATE or DELETE on any pgRDF table, so a write
@@ -20,7 +17,7 @@ CREATE EXTENSION IF NOT EXISTS pgrdf;
 --                      role is an admin for listing (pgRDF guide, "Which
 --                      graphs are listed"). This is the grant that lists every
 --                      graph and adds no right to write. Without it the
---                      console shows nothing of what you load through psql.
+--                      console shows nothing of what another role loads.
 --                      It also reads every other table in this database,
 --                      the system catalogs included (measured: pg_authid, so
 --                      the password verifier of a role that has one). The
@@ -34,9 +31,9 @@ CREATE EXTENSION IF NOT EXISTS pgrdf;
 --                      the console's status reads them.
 --   temp_file_limit    the disk guard for a query that spills to disk.
 --
--- No password: the console connects on 127.0.0.1 inside the container, where
--- pg_hba trusts the caller. From outside the container this role cannot log
--- in (scram-sha-256, and it has no password).
+-- No password: the console connects over the unix socket inside the
+-- container, where pg_hba.conf trusts the caller. From outside the container
+-- this role cannot log in (scram-sha-256, and it has no password).
 CREATE ROLE pgrdf_mcp__pgrdf LOGIN;
 GRANT pg_read_all_data TO pgrdf_mcp__pgrdf;
 GRANT USAGE ON SCHEMA pgrdf TO pgrdf_mcp__pgrdf;

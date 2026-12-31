@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# verify-layering.sh — pgrdf IS pgrdf-core with layers added on top.
+# verify-layering.sh — the two images share their first layer.
 #
 #   bash scripts/verify-layering.sh local    <pgrdf-core image>      <pgrdf image>
 #   bash scripts/verify-layering.sh registry <pgrdf-core repo@index> <pgrdf repo@index>
 #
-# The README says the pgrdf image is pgrdf-core plus the console's layers:
-# whoever has pulled one has most of the other, and a third image can be
-# composed on pgrdf-core's layers alone. This script is where that sentence is
-# checked instead of assumed: every layer of pgrdf-core must be a layer of
-# pgrdf, in the same position, and pgrdf must add at least one.
+# The README says both images start with the same layer, PostgreSQL with
+# pgRDF: whoever has pulled one has most of the other, and a third image can
+# be composed on that layer alone. This script is where that sentence is
+# checked instead of assumed.
+#
+#   pgrdf-core   layer 1  PostgreSQL and pgRDF (files)
+#                layer 2  its database
+#   pgrdf        layer 1  the same layer, by digest
+#                layer 2  its own database (the console's role and settings)
+#                then     the console
 #
 #   local     compares the two images in this docker (uncompressed layer ids)
 #   registry  compares the two published indexes, architecture by architecture
@@ -32,15 +37,16 @@ import sys
 label = sys.argv[1]
 core = [l.strip() for l in open(sys.argv[2]) if l.strip()]
 full = [l.strip() for l in open(sys.argv[3]) if l.strip()]
-if not core:
-    sys.exit("%s: pgrdf-core has no layers" % label)
-if len(full) <= len(core):
-    sys.exit("%s: pgrdf has %d layers and pgrdf-core has %d: nothing was added" % (label, len(full), len(core)))
-for i, layer in enumerate(core):
-    if full[i] != layer:
-        sys.exit("%s: layer %d differs\n  pgrdf-core  %s\n  pgrdf       %s" % (label, i + 1, layer, full[i]))
-print("  ✓ %s: the %d layers of pgrdf-core are the first %d of pgrdf, which adds %d" % (label, len(core), len(core), len(full) - len(core)))
-' "$1" "$2" "$3" || fail "pgrdf is not pgrdf-core plus layers"
+if len(core) != 2:
+    sys.exit("%s: pgrdf-core has %d layers, expected 2 (PostgreSQL with pgRDF, and the database)" % (label, len(core)))
+if len(full) < 3:
+    sys.exit("%s: pgrdf has %d layers: the console is missing" % (label, len(full)))
+if full[0] != core[0]:
+    sys.exit("%s: the first layers differ\n  pgrdf-core  %s\n  pgrdf       %s" % (label, core[0], full[0]))
+if full[1] == core[1]:
+    sys.exit("%s: pgrdf carries pgrdf-core\x27s database layer; its own must hold the console\x27s role" % label)
+print("  ✓ %s: both images start with layer %s; pgrdf-core adds 1, pgrdf adds %d" % (label, core[0][:19], len(full) - 1))
+' "$1" "$2" "$3" || fail "the two images do not share their first layer"
 }
 
 work="$(mktemp -d)"
@@ -82,4 +88,4 @@ for layer in json.load(sys.stdin)["layers"]:
     ;;
 esac
 
-ok "pgrdf = pgrdf-core + the console's layers"
+ok "pgrdf-core and pgrdf share the PostgreSQL + pgRDF layer"

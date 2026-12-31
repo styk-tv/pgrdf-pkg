@@ -3,15 +3,28 @@
 # pgrdf-pkg — two images from one file.
 #
 #   pgrdf-core   PostgreSQL 18 with pgRDF. One port: 5432. No console, no MCP.
-#   pgrdf        pgrdf-core plus the pgRDF console as its own layers: the UI,
+#   pgrdf        the same PostgreSQL and pgRDF, plus the pgRDF console: the UI,
 #                /api and /mcp on port 3303, already connected to the database.
 #
 #   docker run -d --name pgrdf -p 127.0.0.1:3303:3303 ghcr.io/styk-tv/pgrdf
-#   docker run -d --name pgrdf-core -e POSTGRES_PASSWORD=... -p 127.0.0.1:5432:5432 ghcr.io/styk-tv/pgrdf-core
+#   docker run -d --name pgrdf-core -p 127.0.0.1:5432:5432 -v pgrdf-data:/var/lib/postgresql/data ghcr.io/styk-tv/pgrdf-core
+#
+# POSTGRESQL IS CONFIGURED HERE, at build time, with PostgreSQL's own tools:
+# `initdb` creates the database and writes its settings (--set), and
+# `postgres --single` installs pgRDF. The finished database is a layer of the
+# image; nothing prepares anything at start.
+#
+#   pgrdf-core   no helper program: the entry point is `postgres` itself.
+#   pgrdf        two programs have to run, so its entry point is this repo's
+#                supervisor: it starts `postgres` and the console and stops
+#                the container when either ends. It never runs as root.
+#
+# In both, arguments to `docker run <image>` are PostgreSQL's own options (for
+# example `-c max_connections=200`).
 #
 # Nothing upstream is compiled here. PostgreSQL comes from the official image,
 # pgRDF from its attested bundle, the console from its own attested image. The
-# only code built here is this repo's two small Go programs.
+# only code built here is the supervisor, one small Go program.
 
 # ── THE PINS ── every version and digest this repo consumes is written once,
 # here. scripts/lib/pins.sh reads these lines; nothing else repeats them.
@@ -19,17 +32,15 @@
 # Base images are pinned BY DIGEST, tag kept for the reader. A tag is not a
 # pin: postgres:18.7-trixie is rebuilt in place when Debian updates a package
 # (measured 2026-12-23: two pulls of that one tag differed in libc6, openssl
-# and zstd). The release workflow builds each image twice (once to smoke it,
-# once to publish it) and refuses to publish unless the two are identical file
-# by file, which a base that moved between the builds would fail.
+# and zstd).
 ARG GOLANG_IMAGE=golang:1.24-trixie@sha256:5835f052b784aa39f2fe9070def3568605c8bc3fcd810f10402066348b61e716
 ARG ORAS_IMAGE=ghcr.io/oras-project/oras:v1.2.2@sha256:cd549d80c4aa89638aea5964a3cd8193a6dd8abf939a43b5d562c24dbab08ff1
 ARG POSTGRES_IMAGE=postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
 # pgRDF. The images are versioned after it: tag v<PGRDF_VERSION>, with
 # -<PKG_REVISION> appended when the same pgRDF is packaged again (a new
-# console, a new base).
+# console, a new base, a new way of packaging).
 ARG PGRDF_VERSION=0.6.44
-ARG PKG_REVISION=1
+ARG PKG_REVISION=2
 # pgRDF's attested bundle, one artifact per architecture. The defaults name the
 # pinned version by tag. The release workflow overrides both with the manifest
 # digests it has just verified the attestation of (scripts/verify-upstream.sh),
@@ -44,14 +55,14 @@ ARG GIT_SHA=unknown
 ARG IMAGE_VERSION=dev
 
 
+# The supervisor (pgrdf only): a static program, no C library needed.
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE} AS go_build
 ARG TARGETARCH
 WORKDIR /src
 COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags='-s -w' -o /out/pgrdf-pg-launcher ./cmd/pgrdf-pg-launcher \
- && CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags='-s -w' -o /out/pgrdf-supervisor ./cmd/pgrdf-supervisor
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags='-s -w' -o /out/pgrdf-supervisor ./cmd/pgrdf-supervisor
 
 
 # pgRDF: the attested extension bundle for this architecture.
@@ -75,81 +86,110 @@ RUN set -eux; \
   test -s "/out/share/extension/pgrdf--${PGRDF_VERSION}.sql"
 
 
-# The console: one binary at /pgrdf-console, a CA bundle, and its home folder.
+# ── PostgreSQL with pgRDF installed, in the official image. This stage is the
+# workshop: it has a shell, initdb and every PostgreSQL file. The images below
+# take out of it only what a running server needs.
+# pgRDF requires PostgreSQL >= 18.7 (it does not load on 18.6), so the minor is
+# pinned and the smoke asserts the running server's version.
+FROM ${POSTGRES_IMAGE} AS postgres_build
+ARG PGRDF_VERSION
+COPY --from=pgrdf_fetch /out/lib/pgrdf.so /usr/lib/postgresql/18/lib/pgrdf.so
+COPY --from=pgrdf_fetch /out/share/extension/ /usr/share/postgresql/18/extension/
+# Stops the build, rather than the first start, if pgRDF cannot resolve a
+# library on this base.
+RUN set -eux; \
+  f=/usr/lib/postgresql/18/lib/pgrdf.so; \
+  if ldd "$f" | grep 'not found'; then echo "unresolved library for $f on this base" >&2; exit 1; fi; \
+  if ! ldd "$f" | grep -q 'libc\.so\.6 => /'; then echo "ldd resolved no C library for $f: it gave no usable answer on this platform" >&2; exit 1; fi; \
+  install -d -o postgres -g postgres /dbroot /dbroot/var /dbroot/var/lib /dbroot/var/lib/postgresql
+
+# THE FILES A RUNNING SERVER NEEDS, and nothing else: the server program; the
+# three loadable modules (pgRDF, and the two PostgreSQL installs into every
+# database); the data files the server reads while it runs; the control and
+# SQL files of the two extensions; one line each of passwd and group; and
+# exactly the shared libraries those programs resolve to.
+# Not here: initdb and what only initdb reads, psql, pg_isready, a shell.
+RUN set -eux; \
+  mkdir -p /out/etc /out/usr/lib/postgresql/18/bin /out/usr/lib/postgresql/18/lib /out/usr/share/postgresql/18/extension /out/var/lib /out/var/run; \
+  install -d -o postgres -g postgres /out/var/lib/postgresql /out/var/run/postgresql; \
+  cp -L /usr/lib/postgresql/18/bin/postgres /out/usr/lib/postgresql/18/bin/postgres; \
+  for m in plpgsql dict_snowball pgrdf; do cp -L "/usr/lib/postgresql/18/lib/$m.so" "/out/usr/lib/postgresql/18/lib/$m.so"; done; \
+  cp -a /usr/share/postgresql/18/timezonesets /out/usr/share/postgresql/18/timezonesets; \
+  cp -a /usr/share/postgresql/18/tsearch_data /out/usr/share/postgresql/18/tsearch_data; \
+  cp -L /usr/share/postgresql/18/extension/plpgsql.control /usr/share/postgresql/18/extension/plpgsql--*.sql /out/usr/share/postgresql/18/extension/; \
+  cp -L /usr/share/postgresql/18/extension/pgrdf.control /usr/share/postgresql/18/extension/pgrdf--*.sql /out/usr/share/postgresql/18/extension/; \
+  printf 'postgres:x:999:999:postgres:/var/lib/postgresql:/sbin/nologin\n' > /out/etc/passwd; \
+  printf 'postgres:x:999:\n' > /out/etc/group; \
+  for f in /usr/lib/postgresql/18/bin/postgres /usr/lib/postgresql/18/lib/plpgsql.so /usr/lib/postgresql/18/lib/dict_snowball.so /usr/lib/postgresql/18/lib/pgrdf.so; do \
+    ldd "$f" | tr -s '[:space:]' '\n' | grep '^/' | sort -u | xargs -r -I '{}' cp --parents '{}' /out; \
+  done
+
+# THE DATABASE, created and configured here by PostgreSQL's own tools.
+#
+#   initdb --set …      writes each setting into postgresql.conf:
+#                         listen_addresses          all interfaces (docker's -p decides who reaches them)
+#                         unix_socket_directories   /var/run/postgresql
+#                         shared_preload_libraries  pgrdf
+#                         timezone, log_timezone    GMT, the zone PostgreSQL has built in (the
+#                                                   image carries no time zone database)
+#   --auth-local=trust  inside the container (the unix socket) the caller is trusted
+#   --auth-host=…       over TCP a password is required (scram-sha-256); the line
+#                       added to pg_hba.conf extends that from loopback to every
+#                       address. No role has a password: none is baked in.
+#   postgres --single   installs pgRDF in database `postgres`.
+#
+# Single-user mode reports a failed statement on its output and still exits 0,
+# so the last lines read the result back and stop the build unless pgRDF is
+# installed at the pinned version and the settings are in the file.
+USER postgres
+RUN set -eux; \
+  d=/dbroot/var/lib/postgresql/data; \
+  /usr/lib/postgresql/18/bin/initdb -D "$d" --username=postgres \
+    --auth-local=trust --auth-host=scram-sha-256 \
+    --locale=C --encoding=UTF8 \
+    --set 'listen_addresses=*' \
+    --set unix_socket_directories=/var/run/postgresql \
+    --set shared_preload_libraries=pgrdf \
+    --set timezone=GMT --set log_timezone=GMT; \
+  echo 'host    all             all             all                     scram-sha-256' >> "$d/pg_hba.conf"; \
+  echo 'CREATE EXTENSION pgrdf;' | /usr/lib/postgresql/18/bin/postgres --single -D "$d" postgres; \
+  echo "SELECT 'pgrdf-installed=' || extversion FROM pg_extension WHERE extname = 'pgrdf';" \
+    | /usr/lib/postgresql/18/bin/postgres --single -D "$d" postgres > /tmp/installed.txt; \
+  grep -F "pgrdf-installed=${PGRDF_VERSION}\"" /tmp/installed.txt; \
+  for s in "listen_addresses = '\*'" "unix_socket_directories = '/var/run/postgresql'" "shared_preload_libraries = pgrdf" "timezone = GMT" "log_timezone = GMT"; do \
+    grep -q "^$s" "$d/postgresql.conf" || { echo "postgresql.conf does not carry: $s" >&2; exit 1; }; \
+  done; \
+  test ! -e "$d/postmaster.pid"
+
+
+# ── The console: one binary at /pgrdf-console, a CA bundle, a home folder.
 FROM ${CONSOLE_IMAGE} AS console_source
 
 
-# PostgreSQL: the server, initdb, and the two client programs a person needs
-# to load data and check the server from inside the container (psql,
-# pg_isready), with exactly the shared libraries they and pgRDF resolve to.
-# pgRDF requires PostgreSQL >= 18.7 (it does not load on 18.6), so the minor is
-# pinned and the smoke asserts the running server's version.
-# The xterm terminal descriptions are for psql's line editor under
-# `docker exec -it`. The last RUN stops the build, rather than the first
-# start, if pgRDF cannot resolve a library on this base.
-FROM ${POSTGRES_IMAGE} AS postgres_source
-RUN set -eux; \
-  mkdir -p /out/bin /out/etc /out/usr/lib/postgresql/18/bin /out/usr/lib/postgresql/18/lib /out/usr/share/postgresql /out/usr/share/postgresql/18/extension /out/usr/share/postgresql/18/tsearch_data /out/usr/share/postgresql/18/timezonesets /out/var/lib/postgresql /out/var/run/postgresql; \
-  cp -L /bin/sh /out/bin/sh; \
-  for b in postgres initdb psql pg_isready; do cp -L "/usr/lib/postgresql/18/bin/$b" "/out/usr/lib/postgresql/18/bin/$b"; done; \
-  cp -L /usr/lib/postgresql/18/lib/dict_snowball.so /out/usr/lib/postgresql/18/lib/dict_snowball.so; \
-  cp -L /usr/lib/postgresql/18/lib/plpgsql.so /out/usr/lib/postgresql/18/lib/plpgsql.so; \
-  cp -L /usr/share/postgresql/18/catalog_version /out/usr/share/postgresql/18/catalog_version; \
-  cp -L /usr/share/postgresql/18/errcodes.txt /out/usr/share/postgresql/18/errcodes.txt; \
-  cp -L /usr/share/postgresql/18/postgres.bki /out/usr/share/postgresql/18/postgres.bki; \
-  cp -L /usr/share/postgresql/18/information_schema.sql /out/usr/share/postgresql/18/information_schema.sql; \
-  cp -L /usr/share/postgresql/18/snowball_create.sql /out/usr/share/postgresql/18/snowball_create.sql; \
-  cp -L /usr/share/postgresql/18/sql_features.txt /out/usr/share/postgresql/18/sql_features.txt; \
-  cp -L /usr/share/postgresql/18/system_functions.sql /out/usr/share/postgresql/18/system_functions.sql; \
-  cp -L /usr/share/postgresql/18/system_views.sql /out/usr/share/postgresql/18/system_views.sql; \
-  cp -L /usr/share/postgresql/18/system_constraints.sql /out/usr/share/postgresql/18/system_constraints.sql; \
-  cp -a /usr/share/postgresql/18/tsearch_data/. /out/usr/share/postgresql/18/tsearch_data/; \
-  cp -a /usr/share/postgresql/18/timezonesets/. /out/usr/share/postgresql/18/timezonesets/; \
-  cp -L /usr/share/postgresql/postgresql.conf.sample /out/usr/share/postgresql/postgresql.conf.sample; \
-  cp -L /usr/share/postgresql/18/postgresql.conf.sample /out/usr/share/postgresql/18/postgresql.conf.sample; \
-  cp -L /usr/share/postgresql/18/pg_hba.conf.sample /out/usr/share/postgresql/18/pg_hba.conf.sample; \
-  cp -L /usr/share/postgresql/18/pg_ident.conf.sample /out/usr/share/postgresql/18/pg_ident.conf.sample; \
-  cp -L /usr/share/postgresql/18/pg_service.conf.sample /out/usr/share/postgresql/18/pg_service.conf.sample; \
-  cp -L /usr/share/postgresql/18/psqlrc.sample /out/usr/share/postgresql/18/psqlrc.sample; \
-  cp -L /usr/share/postgresql/18/extension/plpgsql.control /out/usr/share/postgresql/18/extension/plpgsql.control; \
-  cp -L /usr/share/postgresql/18/extension/plpgsql--*.sql /out/usr/share/postgresql/18/extension/; \
-  printf 'root:x:0:0:root:/root:/bin/sh\npostgres:x:999:999:postgres:/var/lib/postgresql:/bin/sh\n' > /out/etc/passwd; \
-  printf 'root:x:0:\npostgres:x:999:\n' > /out/etc/group; \
-  for f in /usr/lib/postgresql/18/bin/postgres /usr/lib/postgresql/18/bin/initdb /usr/lib/postgresql/18/bin/psql /usr/lib/postgresql/18/bin/pg_isready /usr/lib/postgresql/18/lib/plpgsql.so /usr/lib/postgresql/18/lib/dict_snowball.so; do \
-    ldd "$f" | tr -s '[:space:]' '\n' | grep '^/' | sort -u | xargs -r -I '{}' cp --parents '{}' /out; \
-  done; \
-  for t in xterm xterm-256color; do \
-    f="$(find /usr/share/terminfo /lib/terminfo -name "$t" 2>/dev/null | head -1)"; \
-    [ -z "$f" ] || cp --parents "$f" /out; \
-  done
-COPY --from=pgrdf_fetch /out/lib/pgrdf.so /out/usr/lib/postgresql/18/lib/pgrdf.so
-COPY --from=pgrdf_fetch /out/share/extension/ /out/usr/share/postgresql/18/extension/
-RUN set -eux; \
-  f=/out/usr/lib/postgresql/18/lib/pgrdf.so; \
-  ldd "$f" | tr -s '[:space:]' '\n' | grep '^/' | sort -u | xargs -r -I '{}' cp --parents '{}' /out; \
-  if ldd "$f" | grep 'not found'; then echo "unresolved library for $f on this base" >&2; exit 1; fi; \
-  if ! ldd "$f" | grep -q 'libc\.so\.6 => /'; then echo "ldd resolved no C library for $f: it gave no usable answer on this platform" >&2; exit 1; fi
-
-
-# What the console needs that pgrdf-core does not already carry: any shared
-# library its binary resolves to that is not in /out yet, and a passwd and
-# group file that also name the user it runs as. Usually no library at all:
-# the console needs libc, libm and libgcc_s, and PostgreSQL with pgRDF brings
-# all three. Computed here so that stays true by measurement.
-FROM postgres_source AS console_extra
+# ── The database of the image with the console: pgrdf-core's database plus
+# the console's read-only role (docker/console-role.sql). Also computed here:
+# any shared library the console resolves to that PostgreSQL with pgRDF does
+# not already bring (usually none: it needs libc, libm and libgcc_s).
+FROM postgres_build AS console_db
+COPY docker/console-role.sql /tmp/console-role.sql
 COPY --from=console_source /pgrdf-console /tmp/pgrdf-console
+USER root
 RUN set -eux; \
-  mkdir -p /extra/etc; \
+  mkdir -p /extra; \
   f=/tmp/pgrdf-console; \
   if ldd "$f" | grep 'not found'; then echo "unresolved library for the console on this base" >&2; exit 1; fi; \
   if ! ldd "$f" | grep -q 'libc\.so\.6 => /'; then echo "ldd resolved no C library for the console: it gave no usable answer on this platform" >&2; exit 1; fi; \
   ldd "$f" | tr -s '[:space:]' '\n' | grep '^/' | sort -u | while read -r lib; do \
     [ -e "/out$lib" ] || cp --parents "$lib" /extra; \
-  done; \
-  cat /out/etc/passwd > /extra/etc/passwd; \
-  printf 'console:x:65532:65532:pgrdf-console:/home/nonroot:/bin/false\n' >> /extra/etc/passwd; \
-  cat /out/etc/group > /extra/etc/group; \
-  printf 'console:x:65532:\n' >> /extra/etc/group
+  done
+USER postgres
+RUN set -eux; \
+  d=/dbroot/var/lib/postgresql/data; \
+  /usr/lib/postgresql/18/bin/postgres --single -D "$d" postgres < /tmp/console-role.sql; \
+  echo "SELECT 'console-role=' || rolname || ',login=' || rolcanlogin || ',member=' || pg_has_role(rolname, 'pg_read_all_data', 'MEMBER') FROM pg_roles WHERE rolname = 'pgrdf_mcp__pgrdf';" \
+    | /usr/lib/postgresql/18/bin/postgres --single -D "$d" postgres > /tmp/role.txt; \
+  grep -F 'console-role=pgrdf_mcp__pgrdf,login=true,member=true"' /tmp/role.txt; \
+  test ! -e "$d/postmaster.pid"
 
 
 # ════════════════════════════ pgrdf-core ════════════════════════════
@@ -164,74 +204,86 @@ LABEL org.opencontainers.image.title="pgrdf-core"
 LABEL org.opencontainers.image.description="PostgreSQL 18 with the pgRDF extension installed and loaded. One port, 5432. No console, no MCP."
 LABEL tv.styk.pgrdf.version="${PGRDF_VERSION}"
 
-# Layer 1: PostgreSQL 18 with pgRDF installed (files only; nothing runs yet).
-COPY --from=postgres_source /out/ /
-# Layer 2: this repo's launcher.
-COPY --from=go_build /out/pgrdf-pg-launcher /usr/local/bin/pgrdf-pg-launcher
-# Layer 3: first-start SQL.
-COPY docker/init-core.sql /etc/pgrdf/init.sql
+# Layer 1: PostgreSQL 18 and pgRDF, files only.
+COPY --from=postgres_build /out/ /
+# Layer 2: the database the build created.
+COPY --from=postgres_build /dbroot/ /
 
-ENV PATH=/usr/local/bin:/usr/lib/postgresql/18/bin:/usr/bin:/bin
+# PostgreSQL does not run as root, and nothing here needs root.
+USER 999:999
 ENV PGDATA=/var/lib/postgresql/data
-ENV PGRDF_PKG_SHARED_PRELOAD_LIBRARIES=pgrdf
-ENV PGRDF_PKG_INITDB_SQL_FILE=/etc/pgrdf/init.sql
-# psql inside the container: connect as postgres to database postgres, and no
-# pager or history file (this image has neither `more` nor a home for root).
-ENV PGUSER=postgres
-ENV PGDATABASE=postgres
-ENV PSQL_PAGER=""
-ENV PSQL_HISTORY=/dev/null
 
-# WHO MAY REACH POSTGRESQL. Inside the container (the unix socket and
-# loopback) PostgreSQL trusts the caller: that is how `docker exec -it <name>
-# psql` works. From OUTSIDE the container a password is required
-# (scram-sha-256), and the postgres role has none until POSTGRES_PASSWORD is
-# given at first start. No password is baked into this image.
-# POSTGRES_HOST_AUTH_METHOD=reject or =trust changes the rule for outside
-# callers; any other value stops the first start before a database is created.
+# WHO MAY REACH POSTGRESQL. Over TCP a password is required (scram-sha-256)
+# and no role has one, so nobody logs in from outside the container until the
+# postgres role is given a password (README, "A password"). No password is
+# baked into this image.
 
 EXPOSE 5432
+# A named volume mounted here receives the image's database the first time it
+# is used; an empty folder mounted here hides it and PostgreSQL will not start.
 VOLUME ["/var/lib/postgresql/data"]
-# PostgreSQL is this container's main process. SIGINT is its "fast shutdown":
-# sessions are ended and the server stops cleanly, without waiting for clients.
+# SIGINT is PostgreSQL's "fast shutdown": sessions are ended and the server
+# stops cleanly, without waiting for clients.
 STOPSIGNAL SIGINT
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD ["/usr/lib/postgresql/18/bin/pg_isready", "-q", "-h", "/var/run/postgresql"]
 
-ENTRYPOINT ["/usr/local/bin/pgrdf-pg-launcher"]
+ENTRYPOINT ["/usr/lib/postgresql/18/bin/postgres"]
 
 
 # ══════════════════════════════ pgrdf ══════════════════════════════
-# pgrdf-core, and on top of it the console. Every layer of pgrdf-core is a
-# layer of this image, unchanged.
-FROM core AS pgrdf
+# The same first layer as pgrdf-core, its own database, the console, and the
+# supervisor that runs the two.
+FROM scratch AS pgrdf
+ARG GIT_SHA
+ARG IMAGE_VERSION
+ARG PGRDF_VERSION
 ARG CONSOLE_VERSION
+LABEL org.opencontainers.image.revision="${GIT_SHA}"
+LABEL org.opencontainers.image.source="https://github.com/styk-tv/pgrdf-pkg"
+LABEL org.opencontainers.image.version="${IMAGE_VERSION}"
 LABEL org.opencontainers.image.title="pgrdf"
 LABEL org.opencontainers.image.description="PostgreSQL 18 with pgRDF and the pgRDF console in one container: the console's UI, /api and /mcp on port 3303, already connected to the database. Read-only by default."
+LABEL tv.styk.pgrdf.version="${PGRDF_VERSION}"
 LABEL tv.styk.pgrdf.console.version="${CONSOLE_VERSION}"
 
-# The user the console runs as, and any library it needs beyond pgrdf-core's.
-COPY --from=console_extra /extra/ /
-# This repo's supervisor: starts PostgreSQL and the console, stops both when
-# either exits.
+# Layer 1: PostgreSQL 18 and pgRDF, files only: pgrdf-core's first layer.
+COPY --from=postgres_build /out/ /
+# Layer 2: the database, with the console's role.
+COPY --from=console_db /dbroot/ /
+# Any library the console needs beyond layer 1 (usually none).
+COPY --from=console_db /extra/ /
+# This repo's supervisor: starts PostgreSQL and the console, and stops the
+# container when either ends.
 COPY --from=go_build /out/pgrdf-supervisor /usr/local/bin/pgrdf-supervisor
 # THE CONSOLE, its own layer: the one binary, byte for byte as its attested
 # image ships it.
 COPY --from=console_source /pgrdf-console /usr/local/bin/pgrdf-console
 # What the console's own image carries beside the binary: the CA bundle (for
 # the https fetches it can be asked to make) and the home folder its backups
-# go to, owned by the user it runs as.
+# go to. The console runs as the user PostgreSQL runs as: nothing in this
+# image is root, so nothing in it can change user.
 COPY --from=console_source /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=console_source --chown=65532:65532 /home/nonroot/ /home/nonroot/
-# First-start SQL: pgrdf-core's, plus the console's read-only role.
-COPY docker/init-pgrdf.sql /etc/pgrdf/init.sql
+COPY --from=console_source --chown=999:999 /home/nonroot/ /home/nonroot/
+
+# Nothing runs as root: the supervisor, PostgreSQL and the console are all
+# this user, and the supervisor refuses to start as uid 0.
+USER 999:999
+ENV PGDATA=/var/lib/postgresql/data
+ENV HOME=/home/nonroot
+
+# WHEN POSTGRESQL OR THE CONSOLE ENDS without having been asked to:
+#   stop      the other is stopped and the container ends, non-zero. Nothing
+#             is hidden from whatever watches the container.
+#   restart   the one that ended is started again; the container stays.
+# Any other value stops the start.
+ENV SUPERVISOR_ON_EXIT=stop
 
 # THE CONSOLE'S SETTINGS: its own variable names, unchanged.
-# The role it connects as is pgrdf_mcp__<PGRDF_INSTANCE>; init.sql creates
+# The role it connects as is pgrdf_mcp__<PGRDF_INSTANCE>; the build created
 # exactly that one, so changing PGRDF_INSTANCE means creating the role too.
 ENV PGRDF_INSTANCE=pgrdf
 ENV PGRDF_DOOR=pgrdf
-ENV PGRDF_HOST=127.0.0.1
+# The unix socket: inside the container, where pg_hba.conf trusts the caller.
+ENV PGRDF_HOST=/var/run/postgresql
 ENV PGRDF_PORT=5432
 ENV PGRDF_DB=postgres
 # Read-only, and reachable through `docker run -p`: the console refuses to
@@ -247,9 +299,10 @@ ENV CONSOLE_MCP=on
 ENV CONSOLE_PUBLIC_URL=http://localhost:3303
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
-EXPOSE 3303
-# The supervisor is this container's main process; it stops both programs on
-# SIGTERM.
+EXPOSE 5432 3303
+VOLUME ["/var/lib/postgresql/data"]
+# The supervisor is this container's main process. On SIGTERM it stops
+# PostgreSQL (fast shutdown) and the console, and exits 0.
 STOPSIGNAL SIGTERM
 # Liveness of the console only: it says the console answers, not that the
 # database does. GET /api/door reports the database.

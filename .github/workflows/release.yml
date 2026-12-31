@@ -3,7 +3,7 @@ name: release
 # Two images from one Dockerfile, released together under one version:
 #
 #   ghcr.io/styk-tv/pgrdf-core   PostgreSQL 18 with pgRDF. Port 5432 only.
-#   ghcr.io/styk-tv/pgrdf        pgrdf-core plus the pgRDF console (port 3303).
+#   ghcr.io/styk-tv/pgrdf        the same, plus the pgRDF console (port 3303).
 #
 # A release is the git tag  v<pgRDF version>  (or  v<pgRDF version>-<n>  for
 # the n-th packaging of one pgRDF version) on a commit of main. The version is
@@ -18,7 +18,7 @@ name: release
 #            Each records what its images contain, file by file.
 #   publish  Both images, both architectures, are pushed BY DIGEST, with no
 #            tag. Each is compared, file by file, with the image that was
-#            smoked, and pgrdf is checked to be pgrdf-core plus layers. The
+#            smoked, and the two are checked to share their first layer. The
 #            digests are attested. Only then do the version tag and `latest`
 #            move.
 #   prove    The published images are pulled with NO credentials on both
@@ -85,13 +85,13 @@ jobs:
           # No go.sum: this repo's Go code uses the standard library only.
           cache: false
 
-      - name: Go format, vet and tests (the launcher and the supervisor are this repo's own code)
+      - name: Go format, vet and tests (the supervisor is this repo's own code)
         run: |
           set -euo pipefail
           out="$(gofmt -l ./cmd ./internal)"
           if [ -n "$out" ]; then echo "::error::gofmt: unformatted files: $out"; exit 1; fi
           go vet ./...
-          go test ./...
+          go test -race ./...
 
       - name: The README names the release these pins build
         run: bash scripts/check-readme.sh
@@ -206,15 +206,15 @@ jobs:
           esac
           [ "$host" = "${{ matrix.arch }}" ] || { echo "::error::this runner is $host, so the smokes would run ${{ matrix.arch }} under emulation"; exit 1; }
 
-      - name: pgrdf is pgrdf-core plus layers
+      - name: The two images share their first layer (PostgreSQL with pgRDF)
         run: bash scripts/verify-layering.sh local pgrdf-core:ci-gate pgrdf:ci-gate
 
-      - name: Smoke pgrdf-core (pgRDF answers, 5432 only, no console, access rules)
+      - name: Smoke pgrdf-core (postgres is the entry point, pgRDF answers, 5432 only, no console)
         run: bash scripts/smoke-core.sh pgrdf-core:ci-gate
 
       # The console binary in the image is compared byte for byte with the one
       # in the console's own attested image for this architecture.
-      - name: Smoke pgrdf (console connected, /mcp served, read-only, access rules)
+      - name: Smoke pgrdf (console connected, nothing as root, stops when either program ends, /mcp served, read-only)
         env:
           CONSOLE_REF: ${{ matrix.arch == 'amd64' && needs.pins.outputs.console_amd64 || needs.pins.outputs.console_arm64 }}
         run: bash scripts/smoke-pgrdf.sh pgrdf:ci-gate
@@ -314,6 +314,11 @@ jobs:
       # Pushed by digest: the images are in the registry, but no tag names
       # them, so nothing can pull them by version or by `latest` yet. The
       # layers come from the caches the two verify jobs wrote for this commit.
+      # That matters for one layer in particular: the database. `initdb` never
+      # writes the same bytes twice, so only the cached layer is the database
+      # that was smoked. If a cache entry is missing, this build creates a new
+      # database and the comparison in the next step refuses it: the run stops
+      # before anything is attested or tagged, and is safe to start again.
       - name: Build pgrdf-core for both architectures and push BY DIGEST (no tag yet)
         id: push_core
         uses: docker/build-push-action@v5
@@ -358,7 +363,7 @@ jobs:
           bash scripts/verify-published.sh core  "$CORE_IMAGE"  "${{ steps.push_core.outputs.digest }}"  gated
           bash scripts/verify-published.sh pgrdf "$PGRDF_IMAGE" "${{ steps.push_pgrdf.outputs.digest }}" gated
 
-      - name: The published pgrdf is the published pgrdf-core plus layers
+      - name: The two published images share their first layer
         run: bash scripts/verify-layering.sh registry "${CORE_IMAGE}@${{ steps.push_core.outputs.digest }}" "${PGRDF_IMAGE}@${{ steps.push_pgrdf.outputs.digest }}"
 
       - name: Rehearsal stops here (nothing attested, no tag moved)
@@ -524,7 +529,8 @@ jobs:
           **\`${CORE_IMAGE}:${VERSION}\`** — PostgreSQL with pgRDF and nothing else. One port, 5432. No console, no MCP.
 
           \`\`\`sh
-          docker run -d --name pgrdf-core -e POSTGRES_PASSWORD=choose-one -p 127.0.0.1:5432:5432 ${CORE_IMAGE}:${VERSION}
+          echo "ALTER ROLE postgres PASSWORD 'choose-one'" | docker run --rm -i -v pgrdf-data:/var/lib/postgresql/data ${CORE_IMAGE}:${VERSION} --single postgres
+          docker run -d --name pgrdf-core -p 127.0.0.1:5432:5432 -v pgrdf-data:/var/lib/postgresql/data ${CORE_IMAGE}:${VERSION}
           \`\`\`
 
           | image | digest |
