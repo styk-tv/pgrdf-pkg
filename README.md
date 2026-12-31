@@ -33,6 +33,8 @@ claude mcp add --transport http pgrdf http://localhost:3303/mcp
 
 **If PostgreSQL or the console ends by itself, the container stops**, with a non-zero status, after shutting the other one down cleanly. Nothing is restarted behind your back: Docker's restart policy (`--restart unless-stopped`) or your orchestrator decides what happens next. To have the one that ended started again inside the running container instead, set `-e SUPERVISOR_ON_EXIT=restart`.
 
+**Keep fewer than six console tabs open in one browser.** With console 0.5.4 each open tab holds a connection, and a browser allows six per site: in the sixth tab reads wait for ever. Closing a tab frees the others at once.
+
 ## pgrdf-core: the database alone
 
 PostgreSQL accepts no login from outside the container until the `postgres` role has a password, and none is built in. Set one, once, on the volume that will hold the data; then start the server on that volume:
