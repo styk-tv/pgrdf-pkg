@@ -148,6 +148,8 @@ echo "ALTER SYSTEM SET shared_preload_libraries = 'pgrdf'" | docker run --rm -i 
 
 For a `pgrdf-core` volume, name `ghcr.io/styk-tv/pgrdf-core` instead.
 
+One thing a `v0.6.44` volume cannot gain: SPARQL's `UCASE`, `LCASE` and `REGEX(…, "i")` handle only ASCII letters in it (`UCASE("élan")` gives `éLAN`). A database keeps the locale it was created with, so to have them right for every letter, load the data into a new volume.
+
 ## Verify what you pulled
 
 Both images carry SLSA Build Provenance v1, signed by this repository's release workflow:

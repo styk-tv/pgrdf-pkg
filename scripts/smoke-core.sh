@@ -137,6 +137,7 @@ ok "5 triples loaded by a client outside the container"
 got="$(sql "$B" "$PASSWORD" -c "SELECT count(*) FROM pgrdf.sparql('SELECT ?name WHERE { GRAPH <$GRAPH> { ?s <http://xmlns.com/foaf/0.1/name> ?name } }')")"
 [ "$got" = "2" ] || die "the SPARQL query returned $got rows, expected the 2 names"
 ok "pgrdf.sparql() returns the 2 names in that graph"
+assert_unicode "$B" "$PASSWORD" "$GRAPH"
 
 # ─────────────────────────────────────────────────────────────────────────────
 step "⑧ a clean stop, and the data is there on the next start"

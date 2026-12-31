@@ -220,3 +220,15 @@ SQL
 )"
   [ "$got" = "5" ] || die "loading the sample graph read '$got' triples, expected 5"
 }
+
+# assert_unicode <container> <password> <graph iri>  — SPARQL's case functions
+# know letters beyond ASCII. They follow the database's locale, which is fixed
+# when the database is created. Needs load_sample's graph (one ex:Manager).
+assert_unicode() {
+  local c="$1" pw="$2" graph="$3" got
+  got="$(sql "$c" "$pw" -c "SELECT * FROM pgrdf.sparql('SELECT (UCASE(\"élan\") AS ?u) (LCASE(\"ÉLAN\") AS ?l) WHERE { GRAPH <$graph> { ?s a <http://example.org/Manager> } }')" | json 'd["u"] + " " + d["l"]')"
+  [ "$got" = "ÉLAN élan" ] || die "UCASE(\"élan\") and LCASE(\"ÉLAN\") give '$got', expected 'ÉLAN élan'"
+  got="$(sql "$c" "$pw" -c "SELECT count(*) FROM pgrdf.sparql('SELECT ?s WHERE { GRAPH <$graph> { ?s a <http://example.org/Manager> FILTER(REGEX(\"élan\", \"^ÉLAN\", \"i\")) } }')")"
+  [ "$got" = "1" ] || die "REGEX(\"élan\", \"^ÉLAN\", \"i\") did not match"
+  ok "UCASE, LCASE and REGEX(…, \"i\") handle letters beyond ASCII (é, É)"
+}

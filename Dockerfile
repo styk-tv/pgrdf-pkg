@@ -136,23 +136,30 @@ RUN set -eux; \
 #   --auth-host=…       over TCP a password is required (scram-sha-256); the line
 #                       added to pg_hba.conf extends that from loopback to every
 #                       address. No role has a password: none is baked in.
-#   postgres --single   installs pgRDF in database `postgres`.
+#   --builtin-locale=…  C.UTF-8, compiled into PostgreSQL, so the image needs no
+#                       locale files. Text sorts by code point, as under C, but
+#                       upper(), lower() and case-insensitive matching know all
+#                       of Unicode. SPARQL's UCASE, LCASE and REGEX(…, "i") are
+#                       built on them: under plain C they handle ASCII only.
+#                       A database keeps its locale for life.
+#   postgres --single   installs pgRDF in database `postgres`. By default it
+#                       exits 0 even when a statement failed; exit_on_error
+#                       makes a failed statement stop the build.
 #
-# Single-user mode reports a failed statement on its output and still exits 0,
-# so the last lines read the result back and stop the build unless pgRDF is
+# The last lines read the result back and stop the build unless pgRDF is
 # installed at the pinned version and the settings are in the file.
 USER postgres
 RUN set -eux; \
   d=/dbroot/var/lib/postgresql/data; \
   /usr/lib/postgresql/18/bin/initdb -D "$d" --username=postgres \
     --auth-local=trust --auth-host=scram-sha-256 \
-    --locale=C --encoding=UTF8 \
+    --locale=C --locale-provider=builtin --builtin-locale=C.UTF-8 --encoding=UTF8 \
     --set 'listen_addresses=*' \
     --set unix_socket_directories=/var/run/postgresql \
     --set shared_preload_libraries=pgrdf \
     --set timezone=GMT --set log_timezone=GMT; \
   echo 'host    all             all             all                     scram-sha-256' >> "$d/pg_hba.conf"; \
-  echo 'CREATE EXTENSION pgrdf;' | /usr/lib/postgresql/18/bin/postgres --single -D "$d" postgres; \
+  echo 'CREATE EXTENSION pgrdf;' | /usr/lib/postgresql/18/bin/postgres --single -c exit_on_error=true -D "$d" postgres; \
   echo "SELECT 'pgrdf-installed=' || extversion FROM pg_extension WHERE extname = 'pgrdf';" \
     | /usr/lib/postgresql/18/bin/postgres --single -D "$d" postgres > /tmp/installed.txt; \
   grep -F "pgrdf-installed=${PGRDF_VERSION}\"" /tmp/installed.txt; \
@@ -185,7 +192,7 @@ RUN set -eux; \
 USER postgres
 RUN set -eux; \
   d=/dbroot/var/lib/postgresql/data; \
-  /usr/lib/postgresql/18/bin/postgres --single -D "$d" postgres < /tmp/console-role.sql; \
+  /usr/lib/postgresql/18/bin/postgres --single -c exit_on_error=true -D "$d" postgres < /tmp/console-role.sql; \
   echo "SELECT 'console-role=' || rolname || ',login=' || rolcanlogin || ',member=' || pg_has_role(rolname, 'pg_read_all_data', 'MEMBER') FROM pg_roles WHERE rolname = 'pgrdf_mcp__pgrdf';" \
     | /usr/lib/postgresql/18/bin/postgres --single -D "$d" postgres > /tmp/role.txt; \
   grep -F 'console-role=pgrdf_mcp__pgrdf,login=true,member=true"' /tmp/role.txt; \
