@@ -66,7 +66,13 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags='-s 
 
 
 # pgRDF: the attested extension bundle for this architecture.
-FROM --platform=$BUILDPLATFORM ${ORAS_IMAGE} AS pgrdf_fetch
+# Not --platform=$BUILDPLATFORM, on purpose. The databases below are built on
+# top of this stage, and the release publishes the very databases it tested by
+# taking them from the build cache. The arm64 images are tested on an arm64
+# machine and published from an amd64 one: with the build machine's platform in
+# this stage the cache does not carry over, and the console's database is
+# created anew (measured 2026-12-31), which the release then refuses.
+FROM ${ORAS_IMAGE} AS pgrdf_fetch
 ARG TARGETARCH
 ARG PGRDF_VERSION
 ARG PGRDF_BUNDLE_AMD64
