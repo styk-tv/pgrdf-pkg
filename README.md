@@ -9,7 +9,7 @@
 
 The database is created and configured when the image is built, with PostgreSQL's own tools, and ships inside the image; nothing prepares anything at start. `pgrdf-core` contains no helper program: its entry point is `postgres` itself. `pgrdf` has two programs to run, so its entry point is a small supervisor that starts both. Nothing in either image runs as root. The two images share their first layer: PostgreSQL with pgRDF.
 
-**Current release: `v0.6.44-2`** — pgRDF 0.6.44 · PostgreSQL 18.7 · console 0.5.4.
+**Current release: `v0.6.45`** — pgRDF 0.6.44 · PostgreSQL 18.7 · console 0.5.4.
 
 ## pgrdf: the database with its console
 
@@ -136,9 +136,11 @@ docker run -d … ghcr.io/styk-tv/pgrdf-core -c max_connections=200 -c shared_bu
 
 ## Versions
 
-Images are versioned after pgRDF: `v0.6.44` carries pgRDF 0.6.44. When the same pgRDF is packaged again — a newer console, a PostgreSQL patch, a new way of packaging — the tag gets a suffix, `v0.6.44-2`, `v0.6.44-3`. A version tag never moves; `latest` names the newest release. Both images are always released together under the same version.
+The images have their own version, three numbers, and it goes up with every release: for a newer pgRDF, a newer console, a PostgreSQL patch or a change to the packaging. So it is not always the version of the pgRDF inside: `v0.6.45` carries pgRDF 0.6.44. A version tag never moves; `latest` names the newest release. Both images are always released together under the same version.
 
 What a given image carries is on its labels (`docker inspect`): `tv.styk.pgrdf.version`, and on `pgrdf` also `tv.styk.pgrdf.console.version`.
+
+**Coming from `v0.6.44-2`.** `v0.6.45` is the same release under a plain version number; its volumes work unchanged. No later version has a suffix.
 
 **Coming from `v0.6.44`.** That release started PostgreSQL through a launcher program and read `POSTGRES_PASSWORD` and `POSTGRES_HOST_AUTH_METHOD`; both variables are now ignored, and its supervisor ran as root, which this one does not. A volume it created still starts, in both images, and keeps its data and password, but pgRDF is not preloaded on it until you say so once, with the container stopped:
 
@@ -157,8 +159,8 @@ One thing a `v0.6.44` volume cannot gain: SPARQL's `UCASE`, `LCASE` and `REGEX(�
 Both images carry SLSA Build Provenance v1, signed by this repository's release workflow:
 
 ```bash
-gh attestation verify oci://ghcr.io/styk-tv/pgrdf:v0.6.44-2 --repo styk-tv/pgrdf-pkg
-gh attestation verify oci://ghcr.io/styk-tv/pgrdf-core:v0.6.44-2 --repo styk-tv/pgrdf-pkg
+gh attestation verify oci://ghcr.io/styk-tv/pgrdf:v0.6.45 --repo styk-tv/pgrdf-pkg
+gh attestation verify oci://ghcr.io/styk-tv/pgrdf-core:v0.6.45 --repo styk-tv/pgrdf-pkg
 ```
 
 ## How the images are made

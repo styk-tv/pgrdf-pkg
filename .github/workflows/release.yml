@@ -5,9 +5,9 @@ name: release
 #   ghcr.io/styk-tv/pgrdf-core   PostgreSQL 18 with pgRDF. Port 5432 only.
 #   ghcr.io/styk-tv/pgrdf        the same, plus the pgRDF console (port 3303).
 #
-# A release is the git tag  v<pgRDF version>  (or  v<pgRDF version>-<n>  for
-# the n-th packaging of one pgRDF version) on a commit of main. The version is
-# read from the Dockerfile's pins; the tag has to say the same.
+# A release is the git tag  v<PKG_VERSION>  on a commit of main: three
+# integers, the images' own version, one higher with every release. It is read
+# from the Dockerfile's pins; the tag has to say the same.
 #
 # The jobs, in order, and what each one is for:
 #
@@ -296,7 +296,7 @@ jobs:
               "https://ghcr.io/v2/${image#ghcr.io/}/manifests/${VERSION}")"
             echo "registry answered $code for ${image}:${VERSION}"
             if [ "$code" = "200" ]; then
-              echo "::error::${image}:${VERSION} is already published; versions are never reused — raise PKG_REVISION in the Dockerfile"
+              echo "::error::${image}:${VERSION} is already published; versions are never reused — raise PKG_VERSION in the Dockerfile"
               exit 1
             fi
           done

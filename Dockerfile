@@ -36,11 +36,12 @@
 ARG GOLANG_IMAGE=golang:1.24-trixie@sha256:5835f052b784aa39f2fe9070def3568605c8bc3fcd810f10402066348b61e716
 ARG ORAS_IMAGE=ghcr.io/oras-project/oras:v1.2.2@sha256:cd549d80c4aa89638aea5964a3cd8193a6dd8abf939a43b5d562c24dbab08ff1
 ARG POSTGRES_IMAGE=postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
-# pgRDF. The images are versioned after it: tag v<PGRDF_VERSION>, with
-# -<PKG_REVISION> appended when the same pgRDF is packaged again (a new
-# console, a new base, a new way of packaging).
+# The version of the two images: three integers, nothing after them, released
+# as the tag v<PKG_VERSION>. It is the images' own number and goes up with every
+# release, whatever changed: pgRDF, the console, the base or the packaging.
+ARG PKG_VERSION=0.6.45
+# The pgRDF inside them.
 ARG PGRDF_VERSION=0.6.44
-ARG PKG_REVISION=2
 # pgRDF's attested bundle, one artifact per architecture. The defaults name the
 # pinned version by tag. The release workflow overrides both with the manifest
 # digests it has just verified the attestation of (scripts/verify-upstream.sh),

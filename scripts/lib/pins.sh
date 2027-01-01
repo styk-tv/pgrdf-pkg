@@ -29,14 +29,14 @@ _pin_must_match() { # name, value, extended regex
 }
 
 PIN_PGRDF_VERSION="$(_pin PGRDF_VERSION)" || exit 1
-PIN_PKG_REVISION="$(_pin PKG_REVISION)" || exit 1
+PIN_PKG_VERSION="$(_pin PKG_VERSION)" || exit 1
 PIN_CONSOLE_VERSION="$(_pin CONSOLE_VERSION)" || exit 1
 PIN_CONSOLE_IMAGE="$(_pin CONSOLE_IMAGE)" || exit 1
 PIN_POSTGRES_IMAGE="$(_pin POSTGRES_IMAGE)" || exit 1
 _pin_bundle="$(_pin PGRDF_BUNDLE_AMD64)" || exit 1
 
 _pin_must_match PGRDF_VERSION "$PIN_PGRDF_VERSION" '^[0-9]+\.[0-9]+\.[0-9]+$' || exit 1
-_pin_must_match PKG_REVISION "$PIN_PKG_REVISION" '^[1-9][0-9]*$' || exit 1
+_pin_must_match PKG_VERSION "$PIN_PKG_VERSION" '^[0-9]+\.[0-9]+\.[0-9]+$' || exit 1
 _pin_must_match CONSOLE_VERSION "$PIN_CONSOLE_VERSION" '^[0-9]+\.[0-9]+\.[0-9]+$' || exit 1
 
 # The console image is written with ${CONSOLE_VERSION} in it; resolve that.
@@ -55,15 +55,11 @@ _pin_must_match POSTGRES_IMAGE "$PIN_POSTGRES_IMAGE" '^postgres:[0-9]+\.[0-9]+-[
 PIN_POSTGRES_SERVER_VERSION="${PIN_POSTGRES_IMAGE#postgres:}"
 PIN_POSTGRES_SERVER_VERSION="${PIN_POSTGRES_SERVER_VERSION%%-*}"
 
-# The version both images are released under: v<pgRDF version>, with
-# -<revision> appended from the second packaging of one pgRDF version on.
-if [ "$PIN_PKG_REVISION" = "1" ]; then
-  PIN_IMAGE_VERSION="v${PIN_PGRDF_VERSION}"
-else
-  PIN_IMAGE_VERSION="v${PIN_PGRDF_VERSION}-${PIN_PKG_REVISION}"
-fi
+# The version both images are released under, as the git tag and the image tag
+# spell it.
+PIN_IMAGE_VERSION="v${PIN_PKG_VERSION}"
 
-export PIN_PGRDF_VERSION PIN_PKG_REVISION PIN_CONSOLE_VERSION PIN_CONSOLE_IMAGE PIN_CONSOLE_REPO PIN_CONSOLE_DIGEST
+export PIN_PGRDF_VERSION PIN_PKG_VERSION PIN_CONSOLE_VERSION PIN_CONSOLE_IMAGE PIN_CONSOLE_REPO PIN_CONSOLE_DIGEST
 export PIN_PGRDF_BUNDLE_REPO PIN_POSTGRES_IMAGE PIN_POSTGRES_SERVER_VERSION PIN_IMAGE_VERSION
 
 # Run directly, it prints them.
